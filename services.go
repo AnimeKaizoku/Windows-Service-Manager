@@ -162,14 +162,33 @@ func withService(name string, fn func(*mgr.Service) error) error {
 
 func startService(name string) error {
 	return withService(name, func(s *mgr.Service) error {
-		if st, err := s.Query(); err == nil && st.State == svc.Running {
-			return nil
-		}
-		if err := s.Start(); err != nil {
-			return fmt.Errorf("start %s: %w", name, err)
-		}
-		return nil
+		return startHandle(name, s)
 	})
+}
+
+func startHandle(name string, s *mgr.Service) error {
+	if st, err := s.Query(); err == nil && st.State == svc.Running {
+		return nil
+	}
+	if err := s.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", name, err)
+	}
+	status, err := s.Query()
+	if err != nil {
+		return fmt.Errorf("query %s: %w", name, err)
+	}
+	timeout := time.Now().Add(30 * time.Second)
+	for status.State != svc.Running {
+		if time.Now().After(timeout) {
+			return fmt.Errorf("timed out waiting for %s to start", name)
+		}
+		time.Sleep(300 * time.Millisecond)
+		status, err = s.Query()
+		if err != nil {
+			return fmt.Errorf("query %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 func stopService(name string) error {
@@ -206,10 +225,7 @@ func restartService(name string) error {
 		if err := stopHandle(name, s); err != nil {
 			return err
 		}
-		if err := s.Start(); err != nil {
-			return fmt.Errorf("start %s: %w", name, err)
-		}
-		return nil
+		return startHandle(name, s)
 	})
 }
 

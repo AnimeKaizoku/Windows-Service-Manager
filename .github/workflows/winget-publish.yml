@@ -53,8 +53,24 @@ jobs:
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
           printf 'version=%s\n' "${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Submit to winget-pkgs
+      - name: Check package exists in winget-pkgs
+        id: exists
         if: ${{ env.HAS_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # winget-releaser only adds versions to an EXISTING package; it errors
+          # if the package has never been published. Skip gracefully until the
+          # first version is merged (submitted manually with wingetcreate).
+          if gh api "repos/microsoft/winget-pkgs/contents/manifests/a/AnimeKaizoku/KaizokuServiceManager" --silent >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::AnimeKaizoku.KaizokuServiceManager is not yet in winget-pkgs. Submit the first version manually (wingetcreate); skipping automated update."
+          fi
+
+      - name: Submit to winget-pkgs
+        if: ${{ env.HAS_TOKEN == 'true' && steps.exists.outputs.present == 'true' }}
         uses: vedantmgoyal9/winget-releaser@4ffc7888bffd451b357355dc214d43bb9f23917e # v2
         with:
           identifier: AnimeKaizoku.KaizokuServiceManager

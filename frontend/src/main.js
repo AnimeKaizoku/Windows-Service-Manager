@@ -1,11 +1,14 @@
 import './style.css';
 import {
     ListServices, StartServices, StopServices, RestartServices,
-    SetStartType, GetConfig, SaveConfig,
+    SetStartType, GetConfig, SaveConfig, GetVersion,
 } from '../wailsjs/go/main/App';
 import { BrowserOpenURL } from '../wailsjs/runtime/runtime';
 
-const VERSION = 'v0.1.0';
+// Populated from the Go backend at startup (stamped at build time). Falls back
+// to "dev" for un-stamped local builds.
+let VERSION = 'dev';
+const versionLabel = () => (/^\d/.test(VERSION) ? 'v' + VERSION : VERSION);
 const GITHUB_URL = 'https://github.com/AnimeKaizoku/Windows-Service-Manager';
 
 // ---------- state ----------
@@ -569,7 +572,7 @@ function openAbout() {
               <img class="about-logo" src="/logo.png" alt="Kaizoku"/>
               <div>
                 <div style="font-size:17px;font-weight:700;">Kaizoku Service Manager</div>
-                <div style="color:var(--subtext0);margin-top:2px;">${VERSION}</div>
+                <div style="color:var(--subtext0);margin-top:2px;">${versionLabel()}</div>
                 <div style="color:var(--overlay1);font-size:12px;margin-top:6px;">AGPL-3.0 &copy; 2026 TsunayoshiSawada</div>
               </div>
             </div>
@@ -673,6 +676,8 @@ function wire() {
 
 async function init() {
     wire();
+    try { VERSION = await GetVersion(); }
+    catch (err) { console.error('load version', err); }
     try { state.config = await GetConfig(); }
     catch (err) { console.error('load config', err); }
     if (!state.config.views) state.config.views = [];

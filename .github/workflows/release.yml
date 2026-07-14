@@ -58,7 +58,7 @@ jobs:
           Write-Host "productVersion set to ${{ steps.ver.outputs.version }}"
 
       - name: Build app + installer
-        run: wails build -platform windows/amd64 -nsis -o KaizokuServiceManager.exe
+        run: wails build -platform windows/amd64 -nsis -ldflags "-X main.version=${{ steps.ver.outputs.version }}" -o KaizokuServiceManager.exe
 
       - name: Stage installer
         shell: pwsh

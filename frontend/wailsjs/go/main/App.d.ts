@@ -4,6 +4,8 @@ import {main} from '../models';
 
 export function GetConfig():Promise<main.Config>;
 
+export function GetVersion():Promise<string>;
+
 export function ListServices():Promise<Array<main.ServiceInfo>>;
 
 export function RestartServices(arg1:Array<string>):Promise<Array<main.ActionResult>>;

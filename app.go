@@ -4,9 +4,19 @@ import (
 	"context"
 )
 
+// version is the application version. It is overridden at build time via
+// -ldflags "-X main.version=x.y.z"; CI stamps the same value into wails.json.
+var version = "dev"
+
 // App is the Wails-bound application object.
 type App struct {
 	ctx context.Context
+}
+
+// GetVersion returns the build version so the UI can display it instead of a
+// hardcoded string that drifts from the released package/registry version.
+func (a *App) GetVersion() string {
+	return version
 }
 
 // NewApp creates a new App application struct.

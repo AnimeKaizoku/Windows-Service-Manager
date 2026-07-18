@@ -49,7 +49,10 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, err
+		// Corrupt config (bad write, external edit): quarantine it so a later
+		// save doesn't silently overwrite the user's data, then start clean.
+		_ = os.Rename(path, path+".corrupt")
+		return Config{Views: []View{}, Favorites: []string{}}, nil
 	}
 	if cfg.Views == nil {
 		cfg.Views = []View{}
@@ -69,5 +72,25 @@ func saveConfig(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	// Write atomically: a temp file in the same directory, then rename over the
+	// target. os.Rename replaces the destination on Windows (MoveFileEx), so an
+	// interrupted or failed write can never truncate the existing config.
+	tmp, err := os.CreateTemp(filepath.Dir(path), "config-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op once the rename succeeds
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }

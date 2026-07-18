@@ -272,7 +272,7 @@ function updateSortHeaders() {
 function toggle(name, index, shift) {
     if (shift && state.lastIndex >= 0) {
         const [a, b] = [state.lastIndex, index].sort((x, y) => x - y);
-        for (let i = a; i <= b; i++) state.selection.add(state.rendered[i].name);
+        for (let i = a; i <= b; i++) state.rendered[i] && state.selection.add(state.rendered[i].name);
     } else {
         if (state.selection.has(name)) state.selection.delete(name);
         else state.selection.add(name);
@@ -285,7 +285,7 @@ function selectRow(name, index, ev) {
     if (ev.shiftKey && state.lastIndex >= 0) {
         const [a, b] = [state.lastIndex, index].sort((x, y) => x - y);
         if (!ev.ctrlKey) state.selection.clear();
-        for (let i = a; i <= b; i++) state.selection.add(state.rendered[i].name);
+        for (let i = a; i <= b; i++) state.rendered[i] && state.selection.add(state.rendered[i].name);
     } else if (ev.ctrlKey) {
         if (state.selection.has(name)) state.selection.delete(name);
         else state.selection.add(name);
@@ -351,6 +351,9 @@ function startAllAuto() {
         const ok = res.filter((r) => r.ok).length;
         toast(`Started ${ok}/${names.length} Automatic service(s).`, ok === names.length ? 'ok' : 'err');
         refresh();
+    }).catch((err) => {
+        toast(`Start all Auto failed: ${esc(String(err))}`, 'err');
+        setStatus(`Start all Auto failed: ${err}`, 'error');
     });
 }
 
@@ -409,7 +412,7 @@ function openContextMenu(ev, svc, index) {
 async function copyText(text) {
     try {
         await navigator.clipboard.writeText(text);
-        toast('Copied: ' + text, 'ok');
+        toast('Copied: ' + esc(text), 'ok');
     } catch {
         toast('Copy failed.', 'err');
     }
@@ -547,7 +550,7 @@ function openViewModal(existing) {
         state.view = { type: 'custom', id: data.id };
         close();
         renderAll();
-        toast(`View “${name}” saved.`, 'ok');
+        toast(`View “${esc(name)}” saved.`, 'ok');
     };
     $('#m-delete').onclick = () => {
         state.config.views = state.config.views.filter((v) => v.id !== view.id);

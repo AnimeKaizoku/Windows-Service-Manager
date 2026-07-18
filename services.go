@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -173,22 +174,7 @@ func startHandle(name string, s *mgr.Service) error {
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", name, err)
 	}
-	status, err := s.Query()
-	if err != nil {
-		return fmt.Errorf("query %s: %w", name, err)
-	}
-	timeout := time.Now().Add(30 * time.Second)
-	for status.State != svc.Running {
-		if time.Now().After(timeout) {
-			return fmt.Errorf("timed out waiting for %s to start", name)
-		}
-		time.Sleep(300 * time.Millisecond)
-		status, err = s.Query()
-		if err != nil {
-			return fmt.Errorf("query %s: %w", name, err)
-		}
-	}
-	return nil
+	return waitForState(name, s, svc.StartPending, svc.Running)
 }
 
 func stopService(name string) error {
@@ -198,26 +184,76 @@ func stopService(name string) error {
 }
 
 func stopHandle(name string, s *mgr.Service) error {
-	st, err := s.Query()
-	if err == nil && st.State == svc.Stopped {
+	if st, err := s.Query(); err == nil && st.State == svc.Stopped {
 		return nil
 	}
-	status, err := s.Control(svc.Stop)
-	if err != nil {
+	if _, err := s.Control(svc.Stop); err != nil {
 		return fmt.Errorf("stop %s: %w", name, err)
 	}
-	timeout := time.Now().Add(30 * time.Second)
-	for status.State != svc.Stopped {
-		if time.Now().After(timeout) {
-			return fmt.Errorf("timed out waiting for %s to stop", name)
-		}
-		time.Sleep(300 * time.Millisecond)
-		status, err = s.Query()
+	return waitForState(name, s, svc.StopPending, svc.Stopped)
+}
+
+// waitForState polls a service until it leaves the pending state, driven by the
+// service's own WaitHint/CheckPoint (the pattern the Windows SCM documents)
+// rather than a fixed timeout, so a slow-but-healthy service that keeps
+// advancing its checkpoint is not reported as a failure. It returns nil once
+// the service reaches final, an error if it settles in some other state, and a
+// timeout error only if it stalls (no checkpoint progress within the service's
+// hint) or exceeds the absolute cap. Transient Query errors are tolerated.
+func waitForState(name string, s *mgr.Service, pending, final svc.State) error {
+	const (
+		absoluteCap    = 2 * time.Minute
+		minGrace       = 10 * time.Second // no-progress window when WaitHint is 0
+		maxQueryErrors = 5
+	)
+	deadline := time.Now().Add(absoluteCap)
+	progressAt := time.Now()
+	oldCheckPoint := uint32(0)
+	queryErrors := 0
+
+	for {
+		status, err := s.Query()
 		if err != nil {
-			return fmt.Errorf("query %s: %w", name, err)
+			queryErrors++
+			if queryErrors > maxQueryErrors || time.Now().After(deadline) {
+				return fmt.Errorf("query %s: %w", name, err)
+			}
+			time.Sleep(300 * time.Millisecond)
+			continue
 		}
+		queryErrors = 0
+
+		if status.State == final {
+			return nil
+		}
+		if status.State != pending {
+			return fmt.Errorf("%s settled in state %q instead of %q",
+				name, stateString(status.State), stateString(final))
+		}
+
+		if status.CheckPoint > oldCheckPoint {
+			oldCheckPoint = status.CheckPoint
+			progressAt = time.Now()
+		} else {
+			grace := time.Duration(status.WaitHint) * time.Millisecond
+			if grace < minGrace {
+				grace = minGrace
+			}
+			if time.Since(progressAt) > grace || time.Now().After(deadline) {
+				return fmt.Errorf("timed out waiting for %s to reach %s",
+					name, stateString(final))
+			}
+		}
+
+		// Sleep a fraction of the service's hint, clamped to a sane range.
+		wait := time.Duration(status.WaitHint) * time.Millisecond / 10
+		if wait < 300*time.Millisecond {
+			wait = 300 * time.Millisecond
+		} else if wait > 10*time.Second {
+			wait = 10 * time.Second
+		}
+		time.Sleep(wait)
 	}
-	return nil
 }
 
 func restartService(name string) error {
@@ -246,15 +282,28 @@ func setStartType(name string, startType uint32) error {
 	})
 }
 
+// runBatch applies fn to each service concurrently (bounded), so start/stop
+// operations that each block waiting for a state transition don't add up
+// serially. Results keep the input order (each goroutine writes its own index).
 func runBatch(names []string, fn func(string) error) []ActionResult {
-	results := make([]ActionResult, 0, len(names))
-	for _, name := range names {
-		r := ActionResult{Name: name, OK: true}
-		if err := fn(name); err != nil {
-			r.OK = false
-			r.Error = err.Error()
-		}
-		results = append(results, r)
+	const maxConcurrent = 8
+	results := make([]ActionResult, len(names))
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			r := ActionResult{Name: name, OK: true}
+			if err := fn(name); err != nil {
+				r.OK = false
+				r.Error = err.Error()
+			}
+			results[i] = r
+		}(i, name)
 	}
+	wg.Wait()
 	return results
 }

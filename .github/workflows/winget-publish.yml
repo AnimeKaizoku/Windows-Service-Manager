@@ -77,4 +77,6 @@ jobs:
           version: ${{ steps.tag.outputs.version }}
           release-tag: ${{ steps.tag.outputs.tag }}
           installers-regex: 'installer\.exe$'
+          # The winget-pkgs fork lives on the token owner's account, not the org.
+          fork-user: TsunayoshiSawada
           token: ${{ secrets.WINGET_TOKEN }}

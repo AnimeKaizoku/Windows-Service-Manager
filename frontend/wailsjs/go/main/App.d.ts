@@ -4,13 +4,27 @@ import {main} from '../models';
 
 export function GetConfig():Promise<main.Config>;
 
+export function GetServiceDetails(arg1:string):Promise<main.ServiceDetails>;
+
 export function GetVersion():Promise<string>;
 
 export function ListServices():Promise<Array<main.ServiceInfo>>;
 
+export function OpenEventViewer(arg1:string,arg2:string):Promise<void>;
+
+export function OpenLogs(arg1:string):Promise<string>;
+
+export function OpenPath(arg1:string):Promise<void>;
+
+export function QueryStatus(arg1:Array<string>):Promise<Array<main.ServiceStatus>>;
+
 export function RestartServices(arg1:Array<string>):Promise<Array<main.ActionResult>>;
 
+export function RevealPath(arg1:string):Promise<void>;
+
 export function SaveConfig(arg1:main.Config):Promise<void>;
+
+export function SetRecovery(arg1:string,arg2:main.Recovery):Promise<void>;
 
 export function SetStartType(arg1:Array<string>,arg2:string):Promise<Array<main.ActionResult>>;
 

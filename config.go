@@ -20,7 +20,8 @@ type View struct {
 type Config struct {
 	Views     []View   `json:"views"`
 	Favorites []string `json:"favorites"`
-	Theme     string   `json:"theme"`
+	// AutoRefresh is the status poll interval in seconds; 0 turns it off.
+	AutoRefresh int `json:"autoRefresh"`
 }
 
 func configPath() (string, error) {

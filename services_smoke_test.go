@@ -21,3 +21,17 @@ func TestListServicesSmoke(t *testing.T) {
 	t.Logf("enumerated %d services, %d with an account, first=%q state=%q start=%q acct=%q",
 		len(svcs), withAccount, svcs[0].Name, svcs[0].State, svcs[0].StartType, svcs[0].Account)
 }
+
+func TestExePath(t *testing.T) {
+	cases := map[string]string{
+		`"C:\Program Files\nssm\nssm.exe" -x`:           `C:\Program Files\nssm\nssm.exe`,
+		`C:\Windows\system32\svchost.exe -k netsvcs -p`: `C:\Windows\system32\svchost.exe`,
+		`C:\Program Files\App\app.EXE --flag`:           `C:\Program Files\App\app.EXE`,
+		`\SystemRoot\System32\drivers\x.sys`:            `\SystemRoot\System32\drivers\x.sys`,
+	}
+	for in, want := range cases {
+		if got := exePath(in); got != want {
+			t.Errorf("exePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

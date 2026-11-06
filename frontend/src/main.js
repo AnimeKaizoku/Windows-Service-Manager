@@ -1,26 +1,29 @@
 import './style.css';
 import {
-    ListServices, StartServices, StopServices, RestartServices,
-    SetStartType, GetConfig, SaveConfig, GetVersion,
+    ListServices, QueryStatus, StartServices, StopServices, RestartServices,
+    SetStartType, GetConfig, SaveConfig, GetVersion, GetServiceDetails,
+    SetRecovery, OpenLogs, OpenEventViewer, RevealPath, OpenPath,
 } from '../wailsjs/go/main/App';
 import { BrowserOpenURL } from '../wailsjs/runtime/runtime';
 
 // Populated from the Go backend at startup (stamped at build time). Falls back
 // to "dev" for un-stamped local builds.
 let VERSION = 'dev';
-const versionLabel = () => (/^\d/.test(VERSION) ? 'v' + VERSION : VERSION);
+const versionLabel = () => (VERSION[0] >= '0' && VERSION[0] <= '9' ? 'v' + VERSION : VERSION);
 const GITHUB_URL = 'https://github.com/AnimeKaizoku/Windows-Service-Manager';
 
 // ---------- state ----------
 const state = {
     services: [],
-    config: { views: [], favorites: [], theme: 'mocha' },
+    config: { views: [], favorites: [], autoRefresh: 0 },
     view: { type: 'builtin', id: 'all' },   // builtin|custom|account
     selection: new Set(),
     search: '',
     sort: { key: 'displayName', dir: 1 },
     lastIndex: -1,
     rendered: [],   // currently rendered (filtered+sorted) services
+    expanded: new Map(),   // service name -> its detail <tr>, kept across renders
+    busy: false,    // an action is running; only one runs at a time
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -30,27 +33,101 @@ const el = (tag, cls, html) => {
     if (html != null) e.innerHTML = html;
     return e;
 };
-const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => (
-    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const esc = (s) => String(s ?? '')
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+const svcByName = (name) => state.services.find((s) => s.name === name);
+const fail = (what) => (err) => toast(`${what} failed: ${err}`, 'err');
 
+const isRunning = (s) => s.state === 'Running';
+const isStopped = (s) => s.state === 'Stopped';
 const BUILTINS = [
-    { id: 'all', label: 'All Services', dot: 'var(--blue)' },
-    { id: 'running', label: 'Running', dot: 'var(--green)' },
-    { id: 'stopped', label: 'Stopped', dot: 'var(--red)' },
-    { id: 'favorites', label: 'Favorites', dot: 'var(--yellow)' },
+    { id: 'all', label: 'All Services', dot: 'var(--blue)', match: () => true },
+    { id: 'running', label: 'Running', dot: 'var(--green)', match: isRunning },
+    { id: 'stopped', label: 'Stopped', dot: 'var(--red)', match: isStopped },
+    { id: 'favorites', label: 'Favorites', dot: 'var(--yellow)', match: (s) => state.config.favorites.includes(s.name) },
 ];
+const builtin = (id) => BUILTINS.find((b) => b.id === id) || BUILTINS[0];
 
 // ---------- data ----------
-async function refresh() {
-    setStatus('Loading services…', 'busy');
+// quiet refreshes come from polling and leave the status bar alone. Calls can
+// overlap: a status poll never overrides a newer full list, but a full list
+// still applies over a newer poll since it is the only thing that brings
+// config changes.
+let refreshSeq = 0, listAppliedSeq = 0;
+async function refresh(quiet = false) {
+    const seq = ++refreshSeq;
+    if (!quiet) setStatus('Loading services…', 'busy');
     try {
-        state.services = await ListServices();
-        setStatus(`Loaded ${state.services.length} services.`);
+        const services = await ListServices();
+        if (seq < listAppliedSeq) return;
+        listAppliedSeq = seq;
+        state.services = services;
+        if (!quiet) setStatus(`Loaded ${state.services.length} services.`);
     } catch (err) {
-        setStatus('Failed to load services: ' + err, 'error');
+        if (!quiet) setStatus('Failed to load services: ' + err, 'error');
     }
     pruneSelection();
     renderAll();
+}
+
+// Updates just the state and PID of the named services. Far cheaper than
+// refresh() since it skips every config read, so polling uses it.
+let polling = false;
+async function refreshStatus(names) {
+    if (polling || !names.length) return;
+    polling = true;
+    const seq = ++refreshSeq;
+    try {
+        const statuses = await QueryStatus(names);
+        if (seq < listAppliedSeq) return;
+        const byName = new Map(statuses.map((st) => [st.name, st]));
+        const changed = [];
+        for (const s of state.services) {
+            const st = byName.get(s.name);
+            if (st && (st.state !== s.state || st.pid !== s.pid)) {
+                s.state = st.state;
+                s.pid = st.pid;
+                changed.push(s);
+            }
+        }
+        if (changed.length) renderStatus(changed);
+    } catch (err) {
+        console.error('query status', err);
+    } finally {
+        polling = false;
+    }
+}
+
+// Polls the services an action touches while it runs and for a few seconds
+// after, so pending transitions and services that exit right after starting
+// show up without pressing F5.
+const isPending = (s) => ['Starting', 'Stopping', 'Resuming', 'Pausing'].includes(s.state);
+const tracked = new Set();
+let pollTimer = null, pollUntil = 0;
+function trackStatus(names) {
+    names.forEach((n) => tracked.add(n));
+    pollUntil = Date.now() + 5000;
+    if (pollTimer) return;
+    pollTimer = setInterval(() => {
+        const pending = state.services.some((s) => tracked.has(s.name) && isPending(s));
+        if (!state.busy && Date.now() > pollUntil && (!pending || Date.now() > pollUntil + 25000)) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            tracked.clear();
+            return;
+        }
+        refreshStatus([...tracked]);
+    }, 1000);
+}
+
+// Optional background status refresh of every service, set from the toolbar.
+// Skipped while the window is hidden or an action is already being polled.
+let autoTimer = null;
+function setAutoRefresh(sec) {
+    clearInterval(autoTimer);
+    autoTimer = sec > 0 ? setInterval(() => {
+        if (!document.hidden && !pollTimer) refreshStatus(state.services.map((s) => s.name));
+    }, sec * 1000) : null;
 }
 
 function accountLabel(a) {
@@ -75,47 +152,38 @@ function accountCounts() {
 }
 
 // ---------- view / filter ----------
-function currentView() {
-    if (state.view.type === 'builtin')
-        return BUILTINS.find((b) => b.id === state.view.id) || BUILTINS[0];
-    if (state.view.type === 'custom')
-        return state.config.views.find((v) => v.id === state.view.id);
-    if (state.view.type === 'account')
-        return { id: state.view.id, label: shortAccount(state.view.id) };
-    return BUILTINS[0];
-}
-
-function inView(s) {
+function viewLabel() {
     const v = state.view;
-    if (v.type === 'builtin') {
-        if (v.id === 'all') return true;
-        if (v.id === 'running') return s.state === 'Running';
-        if (v.id === 'stopped') return s.state === 'Stopped';
-        if (v.id === 'favorites') return state.config.favorites.includes(s.name);
-    } else if (v.type === 'account') {
-        return accountLabel(s.account) === v.id;
-    } else if (v.type === 'custom') {
-        const cv = state.config.views.find((x) => x.id === v.id);
-        if (!cv) return true;
-        const byAcct = cv.account && cv.account.trim()
-            ? accountLabel(s.account).toLowerCase().includes(cv.account.toLowerCase())
-            : false;
-        const byList = (cv.services || []).includes(s.name);
-        if (!cv.account?.trim() && !(cv.services || []).length) return true;
-        return byAcct || byList;
-    }
-    return true;
+    if (v.type === 'custom') return state.config.views.find((x) => x.id === v.id)?.name;
+    if (v.type === 'account') return shortAccount(v.id);
+    return builtin(v.id).label;
 }
 
-function matchesSearch(s) {
-    const q = state.search.trim().toLowerCase();
-    if (!q) return true;
-    return [s.name, s.displayName, s.account, s.state, s.startType, String(s.pid || '')]
-        .some((f) => String(f || '').toLowerCase().includes(q));
+function viewMatcher() {
+    const v = state.view;
+    if (v.type === 'account') return (s) => accountLabel(s.account) === v.id;
+    if (v.type === 'custom') {
+        const cv = state.config.views.find((x) => x.id === v.id);
+        return cv ? (s) => inCustomView(cv, s) : () => true;
+    }
+    return builtin(v.id).match;
+}
+
+// A custom view matches by account substring or explicit list; a view with
+// neither matches everything.
+function inCustomView(cv, s) {
+    const acct = (cv.account || '').trim().toLowerCase();
+    const list = cv.services || [];
+    if (!acct && !list.length) return true;
+    return (acct && accountLabel(s.account).toLowerCase().includes(acct)) || list.includes(s.name);
 }
 
 function computeRendered() {
     const { key, dir } = state.sort;
+    const inView = viewMatcher();
+    const q = state.search.trim().toLowerCase();
+    const matchesSearch = (s) => !q || [s.name, s.displayName, s.account, s.state, s.startType, String(s.pid || '')]
+        .some((f) => String(f || '').toLowerCase().includes(q));
     const list = state.services.filter((s) => inView(s) && matchesSearch(s));
     list.sort((a, b) => {
         let av = a[key], bv = b[key];
@@ -161,10 +229,8 @@ function renderSidebar() {
     const bv = $('#builtin-views');
     bv.innerHTML = '';
     for (const b of BUILTINS) {
-        const badge = b.id === 'all' ? state.services.length
-            : b.id === 'running' ? countFor((s) => s.state === 'Running')
-            : b.id === 'stopped' ? countFor((s) => s.state === 'Stopped')
-            : state.config.favorites.length;
+        // Favorites counts the list itself, including services that are gone.
+        const badge = b.id === 'favorites' ? state.config.favorites.length : countFor(b.match);
         bv.appendChild(sideItem({
             active: state.view.type === 'builtin' && state.view.id === b.id,
             dotColor: b.dot, label: b.label, badge,
@@ -178,14 +244,9 @@ function renderSidebar() {
         cv.appendChild(el('div', 'side-item', '<span class="label" style="color:var(--overlay0)">No views yet</span>'));
     }
     for (const v of state.config.views) {
-        const count = state.services.filter((s) => {
-            const a = v.account?.trim() ? accountLabel(s.account).toLowerCase().includes(v.account.toLowerCase()) : false;
-            const l = (v.services || []).includes(s.name);
-            return a || l;
-        }).length;
         cv.appendChild(sideItem({
             active: state.view.type === 'custom' && state.view.id === v.id,
-            dotColor: 'var(--mauve)', label: v.name, badge: count,
+            dotColor: 'var(--mauve)', label: v.name, badge: countFor((s) => inCustomView(v, s)),
             onClick: () => selectView({ type: 'custom', id: v.id }),
             onEdit: () => openViewModal(v),
         }));
@@ -205,57 +266,86 @@ function renderSidebar() {
 }
 
 function statePill(s) {
-    const st = s.state;
-    let cls = 'pending';
-    if (st === 'Running') cls = 'running';
-    else if (st === 'Stopped') cls = 'stopped';
-    return `<span class="pill ${cls}"><span class="dot"></span>${esc(st)}</span>`;
+    const cls = isRunning(s) ? 'running' : isStopped(s) ? 'stopped' : 'pending';
+    return `<span class="pill ${cls}"><span class="dot"></span>${esc(s.state)}</span>`;
 }
 
+function rowHtml(s, i) {
+    const sel = state.selection.has(s.name);
+    const fav = state.config.favorites.includes(s.name);
+    return `<tr data-i="${i}"${sel ? ' class="selected"' : ''}>
+        <td class="col-check"><input type="checkbox" ${sel ? 'checked' : ''}/></td>
+        <td>
+          <div class="svc-cell">
+            <button class="expander${state.expanded.has(s.name) ? ' open' : ''}" title="Details">▸</button>
+            <div class="svc-name">
+              <span class="svc-display">${fav ? '★ ' : ''}${esc(s.displayName || s.name)}</span>
+              <span class="svc-id">${esc(s.name)}</span>
+            </div>
+          </div>
+        </td>
+        <td>${statePill(s)}</td>
+        <td class="cell-start">${esc(s.startType)}</td>
+        <td class="cell-pid">${s.pid ? s.pid : '-'}</td>
+        <td class="cell-acct" title="${esc(accountLabel(s.account))}">${esc(shortAccount(s.account))}</td>
+      </tr>`;
+}
+
+// Rows by service name, for patching selection and status in place.
+const rowEls = new Map();
+
+// Rebuilds the rows. Only needed when which rows show, or their order, may
+// have changed; selection and status changes patch rows in place instead.
 function renderTable() {
+    // Re-attaching a details row drops focus; give it back afterwards.
+    const focused = document.activeElement?.closest('tr.detail') ? document.activeElement : null;
     const list = computeRendered();
     const tbody = $('#rows');
-    tbody.innerHTML = '';
+    tbody.innerHTML = list.map(rowHtml).join('');
+    rowEls.clear();
+    const rows = [...tbody.children];
+    list.forEach((s, i) => {
+        rowEls.set(s.name, rows[i]);
+        const detail = state.expanded.get(s.name);
+        if (detail) rows[i].after(detail);
+    });
 
-    const view = currentView();
-    $('#view-title').textContent = view ? (view.label || view.name) : 'Services';
+    $('#view-title').textContent = viewLabel() || 'Services';
     const acctNote = state.view.type === 'account' ? ` · account "${state.view.id}"` : '';
     $('#view-meta').textContent = `${list.length} shown${acctNote}`;
-
-    const running = list.filter((s) => s.state === 'Running').length;
-    const stopped = list.filter((s) => s.state === 'Stopped').length;
-    $('#counts').innerHTML =
-        `<span class="count-pill run"><span class="dot"></span>${running} running</span>` +
-        `<span class="count-pill stop"><span class="dot"></span>${stopped} stopped</span>`;
-
+    renderCounts(list);
     $('#empty').classList.toggle('hidden', list.length > 0);
-
-    list.forEach((s, i) => {
-        const tr = el('tr');
-        if (state.selection.has(s.name)) tr.classList.add('selected');
-        const fav = state.config.favorites.includes(s.name);
-        tr.innerHTML = `
-            <td class="col-check"><input type="checkbox" ${state.selection.has(s.name) ? 'checked' : ''}/></td>
-            <td>
-              <div class="svc-name">
-                <span class="svc-display">${fav ? '★ ' : ''}${esc(s.displayName || s.name)}</span>
-                <span class="svc-id">${esc(s.name)}</span>
-              </div>
-            </td>
-            <td>${statePill(s)}</td>
-            <td class="cell-start">${esc(s.startType)}</td>
-            <td class="cell-pid">${s.pid ? s.pid : '-'}</td>
-            <td class="cell-acct" title="${esc(accountLabel(s.account))}">${esc(shortAccount(s.account))}</td>`;
-
-        const cb = tr.querySelector('input');
-        cb.onclick = (ev) => { ev.stopPropagation(); toggle(s.name, i, ev.shiftKey); };
-        tr.onclick = (ev) => { selectRow(s.name, i, ev); };
-        tr.oncontextmenu = (ev) => { ev.preventDefault(); openContextMenu(ev, s, i); };
-        tbody.appendChild(tr);
-    });
 
     updateSortHeaders();
     updateSelCount();
+    focused?.focus();
+}
+
+function renderCounts(list) {
+    $('#counts').innerHTML =
+        `<span class="count-pill run"><span class="dot"></span>${list.filter(isRunning).length} running</span>` +
+        `<span class="count-pill stop"><span class="dot"></span>${list.filter(isStopped).length} stopped</span>`;
+}
+
+// Applies new states and PIDs to the changed rows. Rows only come or go, or
+// move, when the view, sort or search looks at state or PID; then rebuild if
+// they actually did.
+function renderStatus(changed) {
+    const v = state.view;
+    const statusShapesRows = (v.type === 'builtin' && (v.id === 'running' || v.id === 'stopped'))
+        || state.sort.key === 'state' || state.sort.key === 'pid' || state.search.trim();
+    if (statusShapesRows) {
+        const before = state.rendered.map((s) => s.name).join('\n');
+        if (computeRendered().map((s) => s.name).join('\n') !== before) { renderAll(); return; }
+    }
+    for (const s of changed) {
+        const tr = rowEls.get(s.name);
+        if (!tr) continue;
+        tr.children[2].innerHTML = statePill(s);
+        tr.children[4].textContent = s.pid || '-';
+    }
+    renderCounts(state.rendered);
+    renderSidebar();
 }
 
 function updateSortHeaders() {
@@ -269,18 +359,6 @@ function updateSortHeaders() {
 }
 
 // ---------- selection ----------
-function toggle(name, index, shift) {
-    if (shift && state.lastIndex >= 0) {
-        const [a, b] = [state.lastIndex, index].sort((x, y) => x - y);
-        for (let i = a; i <= b; i++) state.selection.add(state.rendered[i].name);
-    } else {
-        if (state.selection.has(name)) state.selection.delete(name);
-        else state.selection.add(name);
-    }
-    state.lastIndex = index;
-    renderTable();
-}
-
 function selectRow(name, index, ev) {
     if (ev.shiftKey && state.lastIndex >= 0) {
         const [a, b] = [state.lastIndex, index].sort((x, y) => x - y);
@@ -294,7 +372,26 @@ function selectRow(name, index, ev) {
         state.selection.add(name);
     }
     state.lastIndex = index;
-    renderTable();
+    renderSelection();
+}
+
+function clearSelection() {
+    state.selection.clear();
+    state.lastIndex = -1;
+}
+
+function selectAllShown() {
+    state.rendered.forEach((s) => state.selection.add(s.name));
+    renderSelection();
+}
+
+function renderSelection() {
+    for (const [name, tr] of rowEls) {
+        const on = state.selection.has(name);
+        tr.classList.toggle('selected', on);
+        tr.querySelector('input').checked = on;
+    }
+    updateSelCount();
 }
 
 function pruneSelection() {
@@ -302,12 +399,16 @@ function pruneSelection() {
     for (const n of [...state.selection]) if (!names.has(n)) state.selection.delete(n);
 }
 
-function selectedNames() { return [...state.selection]; }
+// Only rows currently shown count, so a row hidden by a view filter or a
+// refresh is never acted on.
+function selectedNames() {
+    return state.rendered.filter((s) => state.selection.has(s.name)).map((s) => s.name);
+}
 
 function updateSelCount() {
-    const n = state.selection.size;
+    const n = selectedNames().length;
     $('#selcount').textContent = n ? `${n} selected` : '';
-    $('#check-all').checked = state.rendered.length > 0 && state.rendered.every((s) => state.selection.has(s.name));
+    $('#check-all').checked = state.rendered.length > 0 && n === state.rendered.length;
 }
 
 function toggleFavorite(name) {
@@ -319,39 +420,78 @@ function toggleFavorite(name) {
 }
 
 // ---------- actions ----------
-async function runAction(label, fn) {
-    const names = selectedNames();
+const ACTIONS = {
+    start: () => runAction('Started', StartServices),
+    stop: () => stopSelected(),
+    restart: () => runAction('Restarted', RestartServices),
+};
+
+function setBusy(on) {
+    state.busy = on;
+    document.querySelectorAll('[data-act], [data-startmode], #start-all-auto').forEach((b) => { b.disabled = on; });
+}
+
+async function runAction(label, fn, names = selectedNames()) {
     if (!names.length) { toast('Select one or more services first.', 'err'); return; }
+    if (state.busy) { toast('Another action is still running.', 'err'); return; }
+    setBusy(true);
     setStatus(`${label} ${names.length} service(s)…`, 'busy');
+    trackStatus(names);
     try {
         const results = await fn(names);
         const ok = results.filter((r) => r.ok).length;
-        const fail = results.filter((r) => !r.ok);
-        if (fail.length) {
-            toast(`${label}: ${ok} ok, ${fail.length} failed. ${esc(fail[0].error)}`, 'err');
-            setStatus(`${label}: ${ok} succeeded, ${fail.length} failed.`, 'error');
+        const failed = results.filter((r) => !r.ok);
+        if (failed.length) {
+            toast(`${label}: ${ok} ok, ${failed.length} failed. ${failed[0].error}`, 'err');
+            setStatus(`${label}: ${ok} succeeded, ${failed.length} failed.`, 'error');
         } else {
             toast(`${label} ${ok} service(s).`, 'ok');
             setStatus(`${label} ${ok} service(s).`);
         }
     } catch (err) {
-        toast(`${label} failed: ${esc(String(err))}`, 'err');
+        toast(`${label} failed: ${err}`, 'err');
         setStatus(`${label} failed: ${err}`, 'error');
     }
-    await refresh();
+    setBusy(false);
+    trackStatus([]);
+    await refresh(true);
+}
+
+async function stopSelected() {
+    const names = selectedNames();
+    let msg = names.length > 1
+        ? `Stop ${names.length} services? Running services that depend on them are stopped too.` : '';
+    if (names.length === 1) {
+        const d = await GetServiceDetails(names[0]).catch(() => null);
+        const running = (d?.dependents || []).filter((n) => svcByName(n)?.state === 'Running');
+        if (running.length) msg = `Stopping ${names[0]} also stops: ${running.join(', ')}.`;
+    }
+    if (msg && !await confirmModal('Stop services', msg, 'Stop')) return;
+    runAction('Stopped', StopServices, names);
+}
+
+async function setStartMode(mode) {
+    const n = selectedNames().length;
+    if (mode === 'disabled' && n && !await confirmModal('Disable services',
+        `Set ${n} service(s) to Disabled? They won't start, even manually, until re-enabled.`, 'Disable')) return;
+    runAction('Set ' + mode, (names) => SetStartType(names, mode));
 }
 
 function startAllAuto() {
     const names = state.rendered
-        .filter((s) => s.state === 'Stopped' && s.startType.startsWith('Automatic'))
+        .filter((s) => isStopped(s) && s.startType.startsWith('Automatic'))
         .map((s) => s.name);
     if (!names.length) { toast('No stopped Automatic services in this view.', 'err'); return; }
-    setStatus(`Starting ${names.length} Automatic service(s)…`, 'busy');
-    StartServices(names).then((res) => {
-        const ok = res.filter((r) => r.ok).length;
-        toast(`Started ${ok}/${names.length} Automatic service(s).`, ok === names.length ? 'ok' : 'err');
-        refresh();
-    });
+    runAction('Started', StartServices, names);
+}
+
+async function openLogs(name) {
+    try { toast('Opened ' + await OpenLogs(name), 'ok'); }
+    catch (err) { fail('Open logs')(err); }
+}
+
+function openEventViewer(name) {
+    OpenEventViewer(name, svcByName(name)?.displayName || '').catch(fail('Event Viewer'));
 }
 
 // ---------- context menu ----------
@@ -363,13 +503,8 @@ function closeContextMenu() {
 function openContextMenu(ev, svc, index) {
     closeContextMenu();
     // If the right-clicked row isn't part of the selection, select just it.
-    if (!state.selection.has(svc.name)) {
-        state.selection.clear();
-        state.selection.add(svc.name);
-        state.lastIndex = index;
-        renderTable();
-    }
-    const n = state.selection.size;
+    if (!state.selection.has(svc.name)) selectRow(svc.name, index, {});
+    const n = selectedNames().length;
     const fav = state.config.favorites.includes(svc.name);
 
     const menu = el('div', 'ctx-menu');
@@ -385,13 +520,17 @@ function openContextMenu(ev, svc, index) {
     };
     const sep = () => menu.appendChild(el('div', 'ctx-sep'));
 
-    add('▶', 'Start', () => runAction('Started', StartServices));
-    add('⏹', 'Stop', () => runAction('Stopped', StopServices), 'danger');
-    add('↻', 'Restart', () => runAction('Restarted', RestartServices));
+    add('▶', 'Start', ACTIONS.start);
+    add('⏹', 'Stop', ACTIONS.stop, 'danger');
+    add('↻', 'Restart', ACTIONS.restart);
     sep();
-    add('A', 'Set Automatic', () => runAction('Set auto', (ns) => SetStartType(ns, 'auto')));
-    add('M', 'Set Manual', () => runAction('Set manual', (ns) => SetStartType(ns, 'manual')));
-    add('D', 'Set Disabled', () => runAction('Set disabled', (ns) => SetStartType(ns, 'disabled')), 'danger');
+    add('A', 'Set Automatic', () => setStartMode('auto'));
+    add('M', 'Set Manual', () => setStartMode('manual'));
+    add('D', 'Set Disabled', () => setStartMode('disabled'), 'danger');
+    sep();
+    add('▸', state.expanded.has(svc.name) ? 'Hide details' : 'Show details', () => toggleDetails(svc.name));
+    add('≡', 'Open logs', () => openLogs(svc.name));
+    add('⚑', 'Event Viewer', () => openEventViewer(svc.name));
     sep();
     add('★', fav ? 'Remove from Favorites' : 'Add to Favorites', () => toggleFavorite(svc.name));
     add('⧉', 'Copy service name', () => copyText(svc.name));
@@ -415,32 +554,55 @@ async function copyText(text) {
     }
 }
 
-// ---------- export ----------
-function exportData() {
-    const rows = state.rendered;
-    const view = currentView();
-    const name = view ? (view.label || view.name) : 'services';
+// ---------- modals ----------
+// Renders a modal into #modal-root. Clicking the backdrop calls onDismiss,
+// which defaults to closing it. Returns close.
+function openModal({ width, head, body, foot, onDismiss }) {
     const root = $('#modal-root');
     root.innerHTML = `
       <div class="modal-backdrop">
-        <div class="modal" style="width:420px;">
-          <div class="modal-head">Export view</div>
-          <div class="modal-body">
-            <p style="color:var(--subtext1);">Export <b>${rows.length}</b> service(s) from
-            “${esc(name)}”. Choose a format:</p>
-          </div>
-          <div class="modal-foot">
-            <button class="btn ghost" id="x-cancel">Cancel</button>
-            <div style="display:flex;gap:8px;">
-              <button class="btn ghost" id="x-json">Export JSON</button>
-              <button class="btn" style="background:var(--mauve)" id="x-csv">Export CSV</button>
-            </div>
-          </div>
+        <div class="modal"${width ? ` style="width:${width}px;"` : ''}>
+          <div class="modal-head">${head}</div>
+          <div class="modal-body">${body}</div>
+          <div class="modal-foot">${foot}</div>
         </div>
       </div>`;
     const close = () => { root.innerHTML = ''; };
+    $('.modal-backdrop').onclick = (e) => { if (e.target === e.currentTarget) (onDismiss || close)(); };
+    return close;
+}
+
+function confirmModal(title, message, okLabel) {
+    return new Promise((resolve) => {
+        const done = (ok) => { close(); resolve(ok); };
+        const close = openModal({
+            width: 420,
+            head: esc(title),
+            body: `<p style="color:var(--subtext1);">${esc(message)}</p>`,
+            foot: `<button class="btn ghost" id="c-cancel">Cancel</button>
+                   <button class="btn act-stop" id="c-ok">${esc(okLabel)}</button>`,
+            onDismiss: () => done(false),
+        });
+        $('#c-cancel').onclick = () => done(false);
+        $('#c-ok').onclick = () => done(true);
+        $('#c-ok').focus();
+    });
+}
+
+// ---------- export ----------
+function exportData() {
+    const close = openModal({
+        width: 420,
+        head: 'Export view',
+        body: `<p style="color:var(--subtext1);">Export <b>${state.rendered.length}</b> service(s) from
+            “${esc(viewLabel() || 'services')}”. Choose a format:</p>`,
+        foot: `<button class="btn ghost" id="x-cancel">Cancel</button>
+            <div style="display:flex;gap:8px;">
+              <button class="btn ghost" id="x-json">Export JSON</button>
+              <button class="btn primary" id="x-csv">Export CSV</button>
+            </div>`,
+    });
     $('#x-cancel').onclick = close;
-    $('.modal-backdrop').onclick = (e) => { if (e.target.classList.contains('modal-backdrop')) close(); };
     $('#x-csv').onclick = () => { close(); doExport('csv'); };
     $('#x-json').onclick = () => { close(); doExport('json'); };
 }
@@ -452,7 +614,7 @@ function doExport(fmt) {
         const head = ['Name', 'DisplayName', 'State', 'StartType', 'PID', 'Account'];
         const lines = [head.join(',')].concat(rows.map((s) =>
             [s.name, s.displayName, s.state, s.startType, s.pid || '', accountLabel(s.account)]
-                .map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')));
+                .map((v) => `"${String(v).replaceAll('"', '""')}"`).join(',')));
         blob = new Blob([lines.join('\r\n')], { type: 'text/csv' });
         fname = 'services.csv';
     } else {
@@ -470,16 +632,11 @@ function doExport(fmt) {
 function openViewModal(existing) {
     const view = existing || { id: '', name: '', account: '', services: [] };
     const isEdit = !!existing;
-    const root = $('#modal-root');
-
     const picked = new Set(view.services || []);
-    const accounts = accountCounts();
 
-    root.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal">
-          <div class="modal-head">${isEdit ? 'Edit view' : 'New view'}</div>
-          <div class="modal-body">
+    const close = openModal({
+        head: isEdit ? 'Edit view' : 'New view',
+        body: `
             <div class="field">
               <label>View name</label>
               <input type="text" id="m-name" value="${esc(view.name)}" placeholder="e.g. Bots, Web stack, SQL…"/>
@@ -493,17 +650,14 @@ function openViewModal(existing) {
               <label>Pick specific services (optional)</label>
               <input type="text" id="m-filter" placeholder="filter list…"/>
               <div class="svc-picker" id="m-picker"></div>
-            </div>
-          </div>
-          <div class="modal-foot">
+            </div>`,
+        foot: `
             <button class="btn ghost" id="m-delete" style="${isEdit ? '' : 'visibility:hidden'}">Delete</button>
             <div style="display:flex;gap:8px;">
               <button class="btn ghost" id="m-cancel">Cancel</button>
-              <button class="btn" style="background:var(--mauve)" id="m-save">Save</button>
-            </div>
-          </div>
-        </div>
-      </div>`;
+              <button class="btn primary" id="m-save">Save</button>
+            </div>`,
+    });
 
     const picker = $('#m-picker');
     const drawPicker = (filter = '') => {
@@ -525,9 +679,7 @@ function openViewModal(existing) {
     drawPicker();
     $('#m-filter').oninput = (e) => drawPicker(e.target.value);
 
-    const close = () => { root.innerHTML = ''; };
     $('#m-cancel').onclick = close;
-    $('.modal-backdrop').onclick = (e) => { if (e.target.classList.contains('modal-backdrop')) close(); };
     $('#m-save').onclick = () => {
         const name = $('#m-name').value.trim();
         if (!name) { toast('Give the view a name.', 'err'); return; }
@@ -560,14 +712,122 @@ function openViewModal(existing) {
     };
 }
 
+// ---------- details ----------
+function toggleDetails(name) {
+    const row = rowEls.get(name);
+    let detail = state.expanded.get(name);
+    if (detail) {
+        detail.remove();
+        state.expanded.delete(name);
+    } else {
+        detail = el('tr', 'detail', '<td colspan="6"><div class="detail-body">Loading…</div></td>');
+        state.expanded.set(name, detail);
+        row?.after(detail);
+        loadDetails(name);
+    }
+    row?.querySelector('.expander').classList.toggle('open', state.expanded.has(name));
+}
+
+async function loadDetails(name) {
+    const tr = state.expanded.get(name);
+    if (!tr) return;
+    const body = tr.querySelector('.detail-body');
+    try {
+        renderDetails(body, await GetServiceDetails(name));
+    } catch (err) {
+        body.textContent = `Could not read details: ${err}`;
+    }
+}
+
+const RECOVERY_LABELS = {
+    none: 'Take no action',
+    restart: 'Restart the service',
+    run: 'Run a program',
+    reboot: 'Restart the computer',
+};
+
+function renderDetails(body, d) {
+    const none = (msg) => `<span class="muted">${msg}</span>`;
+    const list = (xs) => (xs.length ? xs.map(esc).join(', ') : none('None'));
+    const r = d.recovery;
+    // Windows repeats the last action for every later failure, so pad to the
+    // three slots services.msc shows.
+    const steps = [0, 1, 2].map((i) => r.steps[Math.min(i, r.steps.length - 1)] || { type: 'none', delayMs: 60000 });
+    // "Run a program" is only offered when one is configured; it can't be set here.
+    const types = Object.keys(RECOVERY_LABELS)
+        .filter((t) => t !== 'run' || r.command || steps.some((st) => st.type === 'run'));
+    const step = (i, label) => `<div class="step"><label>${label}<select data-step="${i}">${types.map((t) =>
+        `<option value="${t}" ${steps[i].type === t ? 'selected' : ''}>${RECOVERY_LABELS[t]}</option>`).join('')}</select></label>
+        <label>Delay (seconds)<input type="number" min="0" step="any" data-delay="${i}" value="${steps[i].delayMs / 1000}"/></label></div>`;
+    const logs = d.logFiles.map((f, i) =>
+        `<span class="mono">${esc(f)}</span> <button class="link" data-open="${i}">Open</button>`).join('<br>');
+
+    body.innerHTML = `
+      <dl class="detail-grid">
+        <dt>Description</dt><dd>${esc(d.description) || none('None')}</dd>
+        <dt>Path</dt><dd><span class="mono">${esc(d.binaryPath)}</span>
+          ${d.exePath ? '<button class="link" data-reveal>Show in Explorer</button>' : ''}</dd>
+        <dt>Depends on</dt><dd>${list(d.dependencies)}</dd>
+        <dt>Needed by</dt><dd>${list(d.dependents)}</dd>
+        <dt>Logs</dt><dd>${logs || none('No log file configured')}
+          <button class="link" data-events>Event Viewer</button></dd>
+      </dl>
+      <div class="recovery">
+        <div class="recovery-head">Recovery</div>
+        <div class="recovery-row">
+          ${step(0, 'First failure')}${step(1, 'Second failure')}${step(2, 'Later failures')}
+        </div>
+        <div class="recovery-row">
+          <label>Reset fail count after (hours)<input type="number" min="0" step="any" data-reset
+            data-orig="${r.resetPeriodSec}" value="${+(r.resetPeriodSec / 3600).toFixed(2)}"/></label>
+          <label class="check"><input type="checkbox" data-noncrash ${r.nonCrash ? 'checked' : ''}/>
+            Also when it stops with an error</label>
+          <button class="btn primary" data-save>Save recovery</button>
+        </div>
+        ${r.command ? `<div class="muted">Program: <span class="mono">${esc(r.command)}</span></div>` : ''}
+      </div>`;
+
+    const reveal = body.querySelector('[data-reveal]');
+    if (reveal) reveal.onclick = () => RevealPath(d.exePath).catch(fail('Show in Explorer'));
+    body.querySelectorAll('[data-open]').forEach((b) => {
+        b.onclick = () => OpenPath(d.logFiles[b.dataset.open]).catch(fail('Open'));
+    });
+    body.querySelector('[data-events]').onclick = () => openEventViewer(d.name);
+    body.querySelector('[data-save]').onclick = () => saveRecovery(body, d.name);
+}
+
+async function saveRecovery(body, name) {
+    const num = (input) => Math.max(0, Number(input.value) || 0);
+    const steps = [...body.querySelectorAll('[data-step]')].map((sel) => ({
+        type: sel.value,
+        delayMs: Math.round(num(body.querySelector(`[data-delay="${sel.dataset.step}"]`)) * 1000),
+    }));
+    // The hours box is rounded for display; keep the exact value unless edited.
+    const reset = body.querySelector('[data-reset]');
+    const resetPeriodSec = reset.value === reset.defaultValue
+        ? Number(reset.dataset.orig) : Math.round(num(reset) * 3600);
+    if (steps.some((st) => st.type === 'reboot') && !await confirmModal('Restart the computer',
+        `A failure of ${name} will restart the whole computer. Save anyway?`, 'Save')) return;
+    try {
+        await SetRecovery(name, {
+            steps,
+            resetPeriodSec,
+            nonCrash: body.querySelector('[data-noncrash]').checked,
+            command: '',
+        });
+        toast(`Recovery settings saved for ${name}.`, 'ok');
+        loadDetails(name);
+    } catch (err) {
+        fail('Saving recovery')(err);
+    }
+}
+
 // ---------- about ----------
 function openAbout() {
-    const root = $('#modal-root');
-    root.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal" style="width:440px;">
-          <div class="modal-head">About</div>
-          <div class="modal-body">
+    const close = openModal({
+        width: 440,
+        head: 'About',
+        body: `
             <div class="about-row">
               <img class="about-logo" src="/logo.png" alt="Kaizoku"/>
               <div>
@@ -576,25 +836,18 @@ function openAbout() {
                 <div style="color:var(--overlay1);font-size:12px;margin-top:6px;">AGPL-3.0 &copy; 2026 TsunayoshiSawada</div>
               </div>
             </div>
-            <p style="color:var(--subtext1);">Manage Windows services grouped by logon account and your own custom views.</p>
-          </div>
-          <div class="modal-foot">
-            <button class="btn ghost" id="a-close">Close</button>
-            <button class="btn" style="background:var(--mauve)" id="a-github">View on GitHub</button>
-          </div>
-        </div>
-      </div>`;
-    const close = () => { root.innerHTML = ''; };
+            <p style="color:var(--subtext1);">Manage Windows services grouped by logon account and your own custom views.</p>`,
+        foot: `<button class="btn ghost" id="a-close">Close</button>
+            <button class="btn primary" id="a-github">View on GitHub</button>`,
+    });
     $('#a-close').onclick = close;
-    $('.modal-backdrop').onclick = (e) => { if (e.target.classList.contains('modal-backdrop')) close(); };
     $('#a-github').onclick = () => { BrowserOpenURL(GITHUB_URL); };
 }
 
 // ---------- misc ----------
 function selectView(v) {
     state.view = v;
-    state.selection.clear();
-    state.lastIndex = -1;
+    clearSelection();
     renderAll();
 }
 
@@ -604,12 +857,11 @@ function setStatus(msg, cls) {
     s.className = cls || '';
 }
 
-let toastTimer = [];
 function toast(msg, kind) {
-    const t = el('div', 'toast ' + (kind || ''), msg);
+    const t = el('div', 'toast ' + (kind || ''));
+    t.textContent = msg;
     $('#toast-root').appendChild(t);
-    const id = setTimeout(() => t.remove(), 4200);
-    toastTimer.push(id);
+    setTimeout(() => t.remove(), 4200);
 }
 
 async function persist() {
@@ -619,31 +871,62 @@ async function persist() {
 
 // ---------- wiring ----------
 function wire() {
-    $('#refresh-btn').onclick = refresh;
+    $('#refresh-btn').onclick = () => refresh();
     $('#new-view-btn').onclick = () => openViewModal(null);
     $('#about-btn').onclick = openAbout;
     $('#start-all-auto').onclick = startAllAuto;
     $('#export-btn').onclick = exportData;
 
     document.querySelectorAll('[data-act]').forEach((b) => {
-        b.onclick = () => {
-            const act = b.dataset.act;
-            if (act === 'start') runAction('Started', StartServices);
-            if (act === 'stop') runAction('Stopped', StopServices);
-            if (act === 'restart') runAction('Restarted', RestartServices);
-        };
+        b.onclick = () => ACTIONS[b.dataset.act]();
     });
     document.querySelectorAll('[data-startmode]').forEach((b) => {
-        b.onclick = () => runAction('Set ' + b.dataset.startmode,
-            (names) => SetStartType(names, b.dataset.startmode));
+        b.onclick = () => setStartMode(b.dataset.startmode);
     });
 
-    $('#search').oninput = (e) => { state.search = e.target.value; renderTable(); };
+    $('#auto-refresh').onchange = (e) => {
+        state.config.autoRefresh = Number(e.target.value);
+        persist();
+        setAutoRefresh(state.config.autoRefresh);
+    };
+
+    $('#search').oninput = (e) => {
+        state.search = e.target.value;
+        clearSelection();
+        renderTable();
+    };
 
     $('#check-all').onclick = (e) => {
-        if (e.target.checked) state.rendered.forEach((s) => state.selection.add(s.name));
-        else state.rendered.forEach((s) => state.selection.delete(s.name));
-        renderTable();
+        if (e.target.checked) selectAllShown();
+        else {
+            state.rendered.forEach((s) => state.selection.delete(s.name));
+            renderSelection();
+        }
+    };
+
+    // Row events are delegated so a render doesn't rebind them per row. Detail
+    // rows carry no data-i, so clicks inside them are ignored here.
+    const rows = $('#rows');
+    const rowOf = (e) => {
+        const tr = e.target.closest('tr[data-i]');
+        return tr && { i: Number(tr.dataset.i), s: state.rendered[tr.dataset.i] };
+    };
+    rows.onclick = (e) => {
+        const r = rowOf(e);
+        if (!r) return;
+        if (e.target.matches('input[type="checkbox"]')) selectRow(r.s.name, r.i, { shiftKey: e.shiftKey, ctrlKey: true });
+        else if (e.target.closest('.expander')) toggleDetails(r.s.name);
+        else selectRow(r.s.name, r.i, e);
+    };
+    rows.ondblclick = (e) => {
+        const r = rowOf(e);
+        if (r) toggleDetails(r.s.name);
+    };
+    rows.oncontextmenu = (e) => {
+        const r = rowOf(e);
+        if (!r) return;
+        e.preventDefault();
+        openContextMenu(e, r.s, r.i);
     };
 
     document.querySelectorAll('#grid th.sortable').forEach((th) => {
@@ -663,25 +946,28 @@ function wire() {
     window.addEventListener('blur', closeContextMenu);
 
     document.addEventListener('keydown', (e) => {
+        // Leave keys alone while typing in the search box or a details field.
+        const typing = document.activeElement?.matches('input:not([type="checkbox"]), select, textarea');
         if (e.key === 'Escape') closeContextMenu();
         if (e.key === 'F5') { e.preventDefault(); refresh(); }
-        if (e.key === '/' && document.activeElement !== $('#search')) { e.preventDefault(); $('#search').focus(); }
-        if (e.ctrlKey && e.key.toLowerCase() === 'a' && document.activeElement !== $('#search')) {
+        if (e.key === '/' && !typing) { e.preventDefault(); $('#search').focus(); }
+        if (e.ctrlKey && e.key.toLowerCase() === 'a' && !typing) {
             e.preventDefault();
-            state.rendered.forEach((s) => state.selection.add(s.name));
-            renderTable();
+            selectAllShown();
         }
     });
 }
 
 async function init() {
     wire();
-    try { VERSION = await GetVersion(); }
-    catch (err) { console.error('load version', err); }
-    try { state.config = await GetConfig(); }
-    catch (err) { console.error('load config', err); }
-    if (!state.config.views) state.config.views = [];
-    if (!state.config.favorites) state.config.favorites = [];
+    const [version, config] = await Promise.all([
+        GetVersion().catch((err) => { console.error('load version', err); return VERSION; }),
+        GetConfig().catch((err) => { console.error('load config', err); return state.config; }),
+    ]);
+    VERSION = version;
+    state.config = config;
+    $('#auto-refresh').value = String(state.config.autoRefresh);
+    setAutoRefresh(state.config.autoRefresh);
     await refresh();
 }
 

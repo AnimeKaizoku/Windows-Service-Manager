@@ -12,14 +12,12 @@
     --subtext0: #a6adc8;
     --mauve: #cba6f7;
     --blue: #89b4fa;
-    --sapphire: #74c7ec;
     --green: #a6e3a1;
     --red: #f38ba8;
-    --peach: #fab387;
     --yellow: #f9e2af;
     --teal: #94e2d5;
-    --lavender: #b4befe;
     --radius: 10px;
+    --mono: "Cascadia Mono", Consolas, monospace;
     --shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
 }
 
@@ -126,7 +124,6 @@ body {
 .side-foot .ico { font-size: 14px; }
 
 .about-logo { width: 72px; height: 72px; border-radius: 16px; object-fit: cover; box-shadow: var(--shadow); }
-.about-links { display: flex; gap: 8px; }
 .about-row { display: flex; align-items: center; gap: 14px; }
 
 /* ---------- Main ---------- */
@@ -167,6 +164,7 @@ body {
 .act-start { background: var(--green); }
 .act-stop { background: var(--red); }
 .act-restart { background: var(--blue); }
+.btn.primary { background: var(--mauve); }
 .btn.ghost {
     background: var(--surface0); color: var(--text);
     border: 1px solid var(--surface1);
@@ -174,6 +172,11 @@ body {
 .btn.ghost:hover { background: var(--surface1); }
 .btn.icon-only { display: inline-flex; align-items: center; justify-content: center; padding: 7px 10px; }
 .btn.icon-only svg { display: block; }
+.select {
+    background: var(--surface0); color: var(--text); border: 1px solid var(--surface1);
+    border-radius: 8px; padding: 7px 8px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; outline: none;
+}
 .divider { width: 1px; align-self: stretch; background: var(--surface1); margin: 2px 4px; }
 
 #view-header {
@@ -219,11 +222,40 @@ body {
 #grid tbody tr.selected { background: rgba(203, 166, 247, 0.12); }
 #grid tbody tr.selected:hover { background: rgba(203, 166, 247, 0.18); }
 #grid tbody tr:last-child td { border-bottom: none; }
+#grid tbody tr.detail, #grid tbody tr.detail:hover { cursor: default; background: var(--mantle); }
+
+.svc-cell { display: flex; align-items: center; gap: 8px; }
+.expander {
+    background: none; border: none; padding: 0; width: 16px; cursor: pointer;
+    color: var(--overlay1); font-size: 15px; line-height: 1; transition: transform 0.12s;
+}
+.expander:hover { color: var(--text); }
+.expander.open { transform: rotate(90deg); color: var(--mauve); }
+
+.detail-body { padding: 4px 4px 8px 50px; font-size: 12.5px; color: var(--subtext1); cursor: text; }
+.detail-grid { display: grid; grid-template-columns: 110px 1fr; gap: 6px 14px; margin: 0 0 12px; }
+.detail-grid dt { color: var(--overlay1); font-weight: 600; }
+.detail-grid dd { margin: 0; word-break: break-all; }
+.mono { font-family: var(--mono); font-size: 11.5px; }
+.muted { color: var(--overlay0); }
+.link { background: none; border: none; padding: 0 4px; cursor: pointer; color: var(--blue); font-size: 12px; }
+.link:hover { text-decoration: underline; }
+.recovery { border-top: 1px solid var(--surface0); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.recovery-head { font-weight: 700; color: var(--text); }
+.recovery-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.recovery-row label { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--overlay1); }
+.recovery-row label.check { flex-direction: row; align-items: center; gap: 6px; }
+.recovery-row select, .recovery-row input[type="number"] {
+    background: var(--base); color: var(--text); border: 1px solid var(--surface1);
+    border-radius: 6px; padding: 5px 8px; font-size: 12.5px; outline: none;
+}
+.recovery-row input[type="number"] { width: 110px; }
+.recovery-row .step { display: flex; flex-direction: column; gap: 6px; }
 
 .svc-name { display: flex; flex-direction: column; }
 .svc-display { font-weight: 600; color: var(--text); }
-.svc-id { font-size: 11px; color: var(--overlay1); font-family: "Cascadia Mono", Consolas, monospace; }
-.cell-pid { font-family: "Cascadia Mono", Consolas, monospace; color: var(--subtext0); }
+.svc-id { font-size: 11px; color: var(--overlay1); font-family: var(--mono); }
+.cell-pid { font-family: var(--mono); color: var(--subtext0); }
 .cell-acct { color: var(--subtext1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
 .cell-start { color: var(--subtext1); }
 

@@ -6,6 +6,10 @@ export function GetConfig() {
   return window['go']['main']['App']['GetConfig']();
 }
 
+export function GetServiceDetails(arg1) {
+  return window['go']['main']['App']['GetServiceDetails'](arg1);
+}
+
 export function GetVersion() {
   return window['go']['main']['App']['GetVersion']();
 }
@@ -14,12 +18,36 @@ export function ListServices() {
   return window['go']['main']['App']['ListServices']();
 }
 
+export function OpenEventViewer(arg1, arg2) {
+  return window['go']['main']['App']['OpenEventViewer'](arg1, arg2);
+}
+
+export function OpenLogs(arg1) {
+  return window['go']['main']['App']['OpenLogs'](arg1);
+}
+
+export function OpenPath(arg1) {
+  return window['go']['main']['App']['OpenPath'](arg1);
+}
+
+export function QueryStatus(arg1) {
+  return window['go']['main']['App']['QueryStatus'](arg1);
+}
+
 export function RestartServices(arg1) {
   return window['go']['main']['App']['RestartServices'](arg1);
 }
 
+export function RevealPath(arg1) {
+  return window['go']['main']['App']['RevealPath'](arg1);
+}
+
 export function SaveConfig(arg1) {
   return window['go']['main']['App']['SaveConfig'](arg1);
+}
+
+export function SetRecovery(arg1, arg2) {
+  return window['go']['main']['App']['SetRecovery'](arg1, arg2);
 }
 
 export function SetStartType(arg1, arg2) {

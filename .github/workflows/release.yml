@@ -2,13 +2,13 @@ name: Release
 
 on:
   push:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - '.github/**'
-      - 'LICENSE'
-      - 'legacy/**'
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 0.2.0 (a v<version> tag/release is created)'
+        required: true
 
 permissions:
   contents: write
@@ -45,9 +45,18 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $version = "0.1.$($env:GITHUB_RUN_NUMBER)"
+          # On a tag push, github.ref_name is the tag (e.g. v0.2.0). On manual
+          # dispatch, the version comes from the required input.
+          $verInput = "${{ github.event.inputs.version }}"
+          if ($verInput) {
+            $version = $verInput.TrimStart('v')
+          } else {
+            $version = "${{ github.ref_name }}".TrimStart('v')
+          }
+          if (-not $version) { throw "Could not determine the version to release." }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=v$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing version $version"
 
       - name: Stamp version into wails.json
         shell: pwsh
